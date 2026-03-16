@@ -200,6 +200,52 @@ Overall average: **60-90% token reduction** on common development operations.
 "##;
 
 /// Main entry point for `rtk init`
+/// Prompt the user for telemetry consent exactly once, during `rtk init`.
+/// Only shown when a telemetry endpoint was compiled in AND no decision
+/// has been recorded yet (first run). Silently skipped otherwise.
+fn maybe_prompt_telemetry_consent() {
+    use std::io::{self, BufRead, IsTerminal, Write};
+
+    // Skip entirely if no telemetry endpoint is compiled into this binary
+    if !crate::telemetry::is_configured() {
+        return;
+    }
+
+    // Skip if the user has already made a decision (Some(true/false))
+    if crate::config::telemetry_enabled().is_some() {
+        return;
+    }
+
+    // Non-interactive (CI, pipe) → default to declined, no prompt
+    if !io::stdin().is_terminal() {
+        let _ = crate::telemetry::record_consent(false);
+        return;
+    }
+
+    eprintln!();
+    eprintln!("  Telemetry: RTK can send anonymous usage stats to help improve the tool.");
+    eprintln!("  What's sent: rtk version, OS, command counts, token savings — NO secrets,");
+    eprintln!("  NO command output, NO file paths. One ping per day, 2-second timeout.");
+    eprintln!("  You can change this anytime: rtk config or RTK_TELEMETRY_DISABLED=1");
+    eprint!("  Share anonymous stats? [y/N] ");
+    let _ = io::stderr().flush();
+
+    let mut line = String::new();
+    let consented = io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map(|_| matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
+        .unwrap_or(false);
+
+    if let Err(e) = crate::telemetry::record_consent(consented) {
+        eprintln!("  (Could not save telemetry preference: {})", e);
+    } else if consented {
+        eprintln!("  Telemetry enabled. Thank you!");
+    } else {
+        eprintln!("  Telemetry disabled.");
+    }
+}
+
 pub fn run(
     global: bool,
     install_claude: bool,
@@ -215,14 +261,20 @@ pub fn run(
 
     // Mode selection
     match (install_claude, install_opencode, claude_md, hook_only) {
-        (false, true, _, _) => run_opencode_only_mode(verbose),
-        (true, opencode, true, _) => run_claude_md_mode(global, verbose, opencode),
-        (true, opencode, false, true) => run_hook_only_mode(global, patch_mode, verbose, opencode),
-        (true, opencode, false, false) => run_default_mode(global, patch_mode, verbose, opencode),
+        (false, true, _, _) => run_opencode_only_mode(verbose)?,
+        (true, opencode, true, _) => run_claude_md_mode(global, verbose, opencode)?,
+        (true, opencode, false, true) => run_hook_only_mode(global, patch_mode, verbose, opencode)?,
+        (true, opencode, false, false) => run_default_mode(global, patch_mode, verbose, opencode)?,
         (false, false, _, _) => {
             anyhow::bail!("at least one of install_claude or install_opencode must be true")
         }
     }
+
+    // Prompt for telemetry consent once, on the first run where setup succeeds.
+    // Only shown when a telemetry endpoint is compiled into the binary.
+    maybe_prompt_telemetry_consent();
+
+    Ok(())
 }
 
 /// Prepare hook directory and return paths (hook_dir, hook_path)
